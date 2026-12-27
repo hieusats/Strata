@@ -206,8 +206,13 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     for (const auto& l : e.L) {
         if (l.mixer != 2) continue;
         uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
+        const size_t resident = l.dsa.cold ? std::min(kc_b, e.offload.hot * kv_rb) : kc_b;
+        CK(cudaMemcpyAsync(b, l.dsa.kc, resident, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, resident, cudaMemcpyDeviceToHost, e.st));
+        if (resident < kc_b) {
+            std::memcpy(b + resident, l.dsa.cold->k, kc_b - resident);
+            std::memcpy(b + kc_b + resident, l.dsa.cold->v, vc_b - resident);
+        }
         CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
         off += lb;
     }
@@ -261,10 +266,15 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
         const uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
+        const size_t resident = l.dsa.cold ? std::min(copy_kc_b, e.offload.hot * kv_rb) : copy_kc_b;
+        CK(cudaMemcpyAsync(l.dsa.kc, b, resident, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, resident, cudaMemcpyHostToDevice, e.st));
+        if (resident < copy_kc_b) {
+            std::memcpy(l.dsa.cold->k, b + resident, copy_kc_b - resident);
+            std::memcpy(l.dsa.cold->v, b + saved_kc_b + resident, copy_vc_b - resident);
+        }
         CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
-        h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
+        h2d_bytes += 2 * resident + copy_ikc_b;
         off += saved_lb;
     }
     if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {

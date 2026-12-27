@@ -204,6 +204,12 @@ if(_nc_standalone)
 endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NEMOCHONK_HIP)
+    add_executable(ncx_tiered_kv_test ncx/ncx_tiered_kv_test.cpp)
+    target_link_libraries(ncx_tiered_kv_test PRIVATE nemochonk_core)
+    add_test(NAME ncx_tiered_kv COMMAND ncx_tiered_kv_test)
+    set_tests_properties(ncx_tiered_kv PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----

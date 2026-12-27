@@ -80,6 +80,9 @@ using bf16 = __nv_bfloat16;
         }                                                                                                  \
     } while (0)
 
+#include "ncx_tiered_dsa.cuh"
+#include <memory>
+
 // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
 static double g_vram_reserve_mib = -1;
 
@@ -224,6 +227,7 @@ constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GD
 constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
 constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
 constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
+static_assert(DSA_TOPK == ncx::TieredKV::topk);
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
 
 static bool pp_dp4a_requested(bool arch_default = false) {
@@ -322,6 +326,7 @@ struct Dsa {
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
     bf16 *ikc = nullptr;
+    std::shared_ptr<ncx::ColdKV> cold;
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -463,6 +468,8 @@ struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
     ~Engine() {
+        if (offload.archived) std::fprintf(stderr, "[kv] NVMe: archived %.2f MiB, staged %.2f MiB (logical transfers)\n",
+                                          offload.archived / 1048576.0, offload.staged / 1048576.0);
         if (cpool) cpool.reset();
         if (pp_read_pool) pp_read_pool.reset();
         if (stc) (void)cudaStreamSynchronize(stc);
@@ -483,6 +490,7 @@ struct Engine {
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    ncx::TieredKV offload;
     NcKvType kv_type = parse_kv_type();
     bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
     const char* kv_source = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0') ? "from NCX_KV_TYPE" : "default";
@@ -1552,15 +1560,17 @@ struct Engine {
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
+        const double kv_data = ndsa * double(offload.device_rows(max_ctx)) * 2 * kv_rb;
+        const double kv_index = ndsa * double(max_ctx) * IDX_HD * 2;
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
 #else
         const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
 #endif
         p.elastic_kv = elastic_plan;
-        p.kv_max = kv_full_bytes / GIB;
-        if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        p.kv_max = (kv_data + kv_index) / GIB;
+        if (!elastic_plan) state += kv_data + kv_index;
+        else if (!offload.dir.empty()) state += kv_data; // only the index grows elastically
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -1835,6 +1845,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f (kv_max %.2f%s) + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.kv_max, p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
+    if (!offload.dir.empty()) {
+        offload.init(max_ctx, nc_kv_row_bytes(ATT_HD, kv_type));
+        std::fprintf(stderr, "[kv] NVMe Q8_0: %d hot rows, %d staging rows, %.2f MiB file per DSA layer; index on GPU\n",
+                     offload.hot, offload.device_rows(max_ctx) - offload.hot, 2.0 * (max_ctx - offload.hot) * offload.rb / 1048576.0);
+    }
     CK(cudaStreamCreate(&st));
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
     CK(cudaStreamCreateWithFlags(&st3, cudaStreamNonBlocking));
@@ -1939,16 +1954,23 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
+                if (!offload.dir.empty()) {
+                    d.cold = std::make_shared<ncx::ColdKV>();
+                    if (!d.cold->open_layer(offload.dir, (max_ctx - offload.hot) * kv_rb)) {
+                        std::fprintf(stderr, "[kv] cannot allocate NVMe cache in %s: %s\n", offload.dir.c_str(), std::strerror(errno));
+                        return false;
+                    }
+                }
+                if (kv_elastic && !d.cold) {
                     d.kc = kv_arena.add(kv_rb);
                     d.vc = kv_arena.add(kv_rb);
-                    d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
-                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
                 } else {
-                    d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                    d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    const size_t bytes = offload.device_rows(max_ctx) * kv_rb;
+                    d.kc = kv_alloc_bytes(bytes, kv_rb, &bytes_state);
+                    d.vc = kv_alloc_bytes(bytes, kv_rb, &bytes_state);
                 }
+                d.ikc = kv_elastic ? (bf16*)kv_arena.add((size_t)IDX_HD * 2) : kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
             }
         }
         if (tensor(p + "ffn_norm.weight")) {
@@ -5006,7 +5028,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+    const bool cold = d.cold && p0 + T > offload.hot;
+    if (cold) ncx::append_cold(offload, *d.cold, d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, kv_type, st);
+    else nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
@@ -5055,8 +5079,13 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                         kv_type, nc_device_sm_version(0) >= 80);
+        if (cold) {
+            ncx::attend_cold(offload, *d.cold, d_dsa_q, d.kc, d.vc, d_idx_topk, d_dsa_o, d_split_o, d_split_ml,
+                             p0, T, ATT_HEADS, ATT_HD, kv_type, st);
+        } else {
+            nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+                             kv_type, nc_device_sm_version(0) >= 80);
+        }
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
@@ -5727,7 +5756,7 @@ static int ncx_vmmtest() {
 #include "ncx_pptest.inc"
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: ncx serve|run|plan|golden|dumptaps|s5check --model PACK [--kv-nvme-dir DIR (Linux CUDA, Q8_0, temporary files)] ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";
@@ -5766,6 +5795,8 @@ int main(int argc, char** argv) {
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    const char* nvme_env = std::getenv("NCX_KV_NVME_DIR");
+    std::string kv_dir = nvme_env ? nvme_env : "";
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -5792,6 +5823,12 @@ int main(int argc, char** argv) {
                 ++i;
             } else {
                 info_kv = true;
+            }
+        }
+        else if (a == "--kv-nvme-dir") {
+            kv_dir = nx();
+            if (kv_dir.empty() || kv_dir.rfind("--", 0) == 0) {
+                std::fprintf(stderr, "--kv-nvme-dir needs an existing directory\n"); return 1;
             }
         }
         else if (a == "--gpus") gpus_arg = std::atoi(nx().c_str());
@@ -5868,8 +5905,25 @@ int main(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+    if (!kv_dir.empty()) {
+#if !defined(__linux__) || defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "--kv-nvme-dir requires Linux CUDA\n"); return 1;
+#endif
+        const char* env_type = std::getenv("NCX_KV_TYPE");
+        if (!kv_arg_set && env_type && *env_type) {
+            kv_arg_set = parse_kv_type_str(env_type, kv_arg);
+            if (!kv_arg_set) { std::fprintf(stderr, "invalid NCX_KV_TYPE for NVMe cache\n"); return 1; }
+        }
+        if (ctx <= DSA_TOPK || peer_dev_arg >= 0 || info_kv || (kv_arg_set && kv_arg != NcKvType::Q8_0)) {
+            std::fprintf(stderr, "--kv-nvme-dir requires one GPU, --ctx > 2048 and --kv q8_0\n"); return 1;
+        }
+        kv_arg = NcKvType::Q8_0;
+        kv_arg_set = true;
+    }
     if (cmd == "plan") {
         Engine pe;
+        pe.offload.dir = kv_dir;
+        if (kv_arg_set) pe.kv_type = kv_arg;
         std::string err;
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
@@ -5887,10 +5941,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     Engine e;
+    e.offload.dir = kv_dir;
     if (kv_arg_set) {
         e.kv_type = kv_arg;
         e.kv_pinned = true;
-        e.kv_source = "from --kv";
+        e.kv_source = kv_dir.empty() ? "from --kv" : "NVMe";
     }
     e.taps_dir = taps;
     e.cpu_threads = cpu_experts_arg;
