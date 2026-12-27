@@ -52,15 +52,17 @@ int main() {
         ncx::append_cold(tier, file, k.p, v.p, kc.p, vc.p, pos, n, dim, type, st);
     };
     append(0, ctx - queries);
-    for (int n : {273, 152, 137, 136, 128, 69, 35, 17, 16, 8, 1}) {
-        const int pos = ctx - n;
-        append(pos, n); // overwrite previously staged suffix after a rewind
+    auto compare = [&](int pos, int n) {
+        append(pos, n);
         std::vector<int32_t> ids(n * topk);
         for (int i = 0; i < n; ++i) {
             auto* row = ids.data() + i * topk;
             for (int j = 0; j < topk; ++j) row[j] = int(rng() % (pos + i + 1));
             row[0] = 0; row[1] = tier.hot - 1; row[2] = tier.hot;
             row[3] = row[4] = pos + i; row[5] = -1;
+            row[6] = tier.hot + 65536; // hash collision with row[2]
+            row[7] = tier.hot + 1;
+            row[8] = pos - 1;
         }
         CK(cudaMemcpyAsync(indices.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
         nc_mqa_attention(q.p, full_k.p, full_v.p, indices.p, topk, expected.p, split_o.p, split_ml.p,
@@ -71,8 +73,17 @@ int main() {
         CK(cudaMemcpyAsync(ref.data(), expected.p, ref.size() * 2, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(result.data(), actual.p, result.size() * 2, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        if (ref != result) { std::fprintf(stderr, "Q8_0 mismatch for T=%d\n", n); return 1; }
-    }
+        if (ref != result) { std::fprintf(stderr, "Q8_0 mismatch at %d for T=%d\n", pos, n); std::exit(1); }
+    };
+    for (int n : {273, 152, 137, 136, 128, 69, 35, 17, 16, 8}) compare(ctx - n, n);
+    for (int i = 65; i > 0; --i) compare(ctx - i, 1);
+    if (!tier.decode_hits || !tier.decode_misses) return 1;
+    const auto hits = tier.decode_hits;
+    compare(ctx - 4, 1);
+    if (tier.decode_hits != hits) return 1;
+    file.invalidate();
+    compare(ctx - 3, 1);
+    if (tier.decode_hits != hits) return 1;
     CK(cudaStreamDestroy(st));
     std::puts("Q8_0 dense-cache vs NVMe sparse attention: bit-exact");
 }

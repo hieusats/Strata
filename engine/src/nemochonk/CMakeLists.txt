@@ -115,6 +115,9 @@ endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NEMOCHONK_HIP)
+  target_sources(nemochonk_core PRIVATE ncx/ncx_decode_cache.cu)
+endif()
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include

@@ -470,6 +470,8 @@ struct Engine {
     ~Engine() {
         if (offload.archived) std::fprintf(stderr, "[kv] NVMe: archived %.2f MiB, staged %.2f MiB (logical transfers)\n",
                                           offload.archived / 1048576.0, offload.staged / 1048576.0);
+        if (offload.decode_queries) std::fprintf(stderr, "[kv] decode: %zu layer queries, %zu cached rows, %zu misses, %.3f MiB K/V uploaded\n",
+            offload.decode_queries, offload.decode_hits, offload.decode_misses, 2.0 * offload.rb * offload.decode_misses / 1048576.0);
         if (cpool) cpool.reset();
         if (pp_read_pool) pp_read_pool.reset();
         if (stc) (void)cudaStreamSynchronize(stc);
@@ -1560,7 +1562,8 @@ struct Engine {
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-        const double kv_data = ndsa * double(offload.device_rows(max_ctx)) * 2 * kv_rb;
+        const double kv_data = ndsa * (double(offload.device_rows(max_ctx)) * 2 * kv_rb +
+                                      (offload.dir.empty() ? 0 : ncx::TieredKV::metadata_per_layer));
         const double kv_index = ndsa * double(max_ctx) * IDX_HD * 2;
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
@@ -4881,6 +4884,7 @@ void Engine::reset() {
         heat_rows = 0;
     }
     for (auto& l : L) {
+        if (l.dsa.cold) l.dsa.cold->invalidate();
         if (l.mixer == 1) {
             CK(cudaMemsetAsync(l.gdp.q_conv, 0, (size_t)DQ * 3 * 2, st));
             CK(cudaMemsetAsync(l.gdp.k_conv, 0, (size_t)DK * 3 * 2, st));

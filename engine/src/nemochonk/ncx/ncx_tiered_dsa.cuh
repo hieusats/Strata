@@ -10,6 +10,7 @@ using namespace strata::nemochonk;
 // A single stream orders all transfers against the native append and MQA kernels.
 inline void append_cold(TieredKV& tier, ColdKV& file, const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* kc, void* vc, int pos, int count, int dim, NcKvType type, cudaStream_t st) {
+    if (count != 1) file.invalidate();
     const int prefix = std::clamp(tier.hot - pos, 0, count);
     if (prefix) nc_kv_cache_append(k, v, kc, vc, pos, prefix, dim, st, type);
     for (int i = prefix; i < count; i += TieredKV::capacity) {
@@ -22,9 +23,44 @@ inline void append_cold(TieredKV& tier, ColdKV& file, const __nv_bfloat16* k, co
     }
 }
 
-inline void attend_cold(TieredKV& tier, const ColdKV& file, const __nv_bfloat16* q, void* kc, void* vc,
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+inline void fetch_decode(TieredKV& tier, ColdKV& file, void* kc, void* vc, int32_t* indices, int pos, cudaStream_t st) {
+    static_assert(TieredKV::topk == DecodeCache::width);
+    static_assert((DecodeCache::banks + 1) * DecodeCache::width <= TieredKV::capacity);
+    auto& cache = file.cache;
+    // Each tag holds a 32-bit logical row offset. Clear on discontinuity or wrap.
+    if (cache.next != pos || unsigned(pos) * DecodeCache::width == 0)
+        CK(cudaMemsetAsync(cache.tags, 0, DecodeCache::tag_bytes, st));
+    cache.next = pos + 1;
+    cache.remap(indices, pos, st);
+    CK(cudaMemcpyAsync(tier.ids, cache.demand, DecodeCache::demand_bytes, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    const int misses = tier.ids[0];
+    if (misses < 0) { std::fprintf(stderr, "[kv] invalid DSA row at position %d\n", pos); std::exit(2); }
+    tier.decode_hits += tier.ids[1];
+    tier.decode_misses += misses;
+    ++tier.decode_queries;
+    tier.index_bytes += DecodeCache::demand_bytes;
+    if (!misses) return;
+    auto* buf = tier.buffers[0];
+    const size_t bytes = tier.pack_rows(file, tier.ids + 2, misses, buf);
+    const size_t dst = DecodeCache::start(pos) * tier.rb;
+    CK(cudaMemcpyAsync(static_cast<uint8_t*>(kc) + dst, buf, bytes, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(static_cast<uint8_t*>(vc) + dst, buf + bytes, bytes, cudaMemcpyHostToDevice, st));
+}
+#endif
+
+inline void attend_cold(TieredKV& tier, ColdKV& file, const __nv_bfloat16* q, void* kc, void* vc,
                         int32_t* indices, __nv_bfloat16* out, float* split_o, float* split_ml,
                         int pos, int count, int heads, int dim, NcKvType type, cudaStream_t st) {
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+    if (count == 1) {
+        fetch_decode(tier, file, kc, vc, indices, pos, st);
+        nc_mqa_attention(q, kc, vc, indices, TieredKV::topk, out, split_o, split_ml,
+                         pos, count, heads, dim, st, nullptr, type, false);
+        return;
+    }
+#endif
     for (int base = 0; base < count;) {
         const int len = TieredKV::batch(count - base, TieredKV::group);
         const size_t total = size_t(len) * TieredKV::topk * sizeof(int32_t);

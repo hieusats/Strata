@@ -10,6 +10,7 @@
 #include <vector>
 
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
+#include "ncx_decode_cache.hpp"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -22,12 +23,21 @@ namespace ncx {
 struct ColdKV {
     uint8_t *k = nullptr, *v = nullptr;
     size_t bytes = 0;
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+    DecodeCache cache;
+#endif
+    void invalidate() {
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+        cache.next = -1;
+#endif
+    }
 
     ColdKV() = default;
     ColdKV(const ColdKV&) = delete;
     ColdKV& operator=(const ColdKV&) = delete;
     ~ColdKV() {
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
+        if (cache.tags) cudaFree(cache.tags);
         if (k) munmap(k, bytes);
 #endif
     }
@@ -49,6 +59,10 @@ struct ColdKV {
             }
         }
         close(fd);
+        if (!err) {
+            CK(cudaMalloc(reinterpret_cast<void**>(&cache.tags), DecodeCache::bytes));
+            cache.demand = reinterpret_cast<int*>(cache.tags + DecodeCache::entries);
+        }
         if (err) errno = err;
         return !err;
 #else
@@ -72,6 +86,13 @@ struct TieredKV {
     uint8_t* buffers[2] = {};
     cudaEvent_t ready[2] = {};
     size_t staged = 0, archived = 0, index_bytes = 0;
+    size_t decode_hits = 0, decode_misses = 0, decode_queries = 0;
+    static constexpr size_t metadata_per_layer =
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+        DecodeCache::bytes;
+#else
+        0;
+#endif
 
     TieredKV() = default;
     TieredKV(const TieredKV&) = delete;
@@ -117,24 +138,29 @@ struct TieredKV {
             }
             id = slot;
         }
-        const size_t bytes = touched.size() * rb;
+        const size_t bytes = pack_rows(file, touched.data(), touched.size(), dst);
+        for (int row : touched) slots[row] = -1;
+        touched.clear();
+        return bytes;
+    }
+
+    size_t pack_rows(const ColdKV& file, const int32_t* cold, size_t count, uint8_t* dst) {
+        const size_t bytes = count * rb;
         // Read ahead across the sparse source while writing sequentially to pinned RAM.
-        for (size_t i = 0; i < touched.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
 #if defined(__GNUC__)
-            if (i + 12 < touched.size()) {
-                const size_t next = touched[i + 12] * rb;
+            if (i + 12 < count) {
+                const size_t next = cold[i + 12] * rb;
                 for (size_t j = 0; j < rb; j += 64) {
                     __builtin_prefetch(file.k + next + j);
                     __builtin_prefetch(file.v + next + j);
                 }
             }
 #endif
-            const size_t src = touched[i] * rb;
+            const size_t src = cold[i] * rb;
             std::memcpy(dst + i * rb, file.k + src, rb);
             std::memcpy(dst + bytes + i * rb, file.v + src, rb);
-            slots[touched[i]] = -1;
         }
-        touched.clear();
         staged += bytes * 2;
         return bytes;
     }
