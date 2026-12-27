@@ -57,7 +57,7 @@ struct ColdKV {
     }
 };
 
-// One staging buffer per engine. Keep MQA's query count above 16 when
+// Two host banks share one device table. Keep MQA's query count above 16 when
 // subdividing prefill: smaller launches change the kernel's split reduction.
 struct TieredKV {
     static constexpr int topk = 2048;
@@ -66,30 +66,44 @@ struct TieredKV {
     std::string dir;
     int hot = topk;
     size_t rb = 0;
-    std::vector<int32_t> ids, slots, touched;
-    std::vector<uint8_t> keys, values;
-    size_t staged = 0, archived = 0;
+    static constexpr int group = 4 * tile;
+    std::vector<int32_t> slots, touched;
+    int32_t* ids = nullptr;
+    uint8_t* buffers[2] = {};
+    cudaEvent_t ready[2] = {};
+    size_t staged = 0, archived = 0, index_bytes = 0;
+
+    TieredKV() = default;
+    TieredKV(const TieredKV&) = delete;
+    TieredKV& operator=(const TieredKV&) = delete;
+    ~TieredKV() {
+        for (auto ev : ready) if (ev) cudaEventDestroy(ev);
+        if (ids) cudaFreeHost(ids);
+    }
+    static bool needs_file(int ctx) { return ctx > topk + capacity; }
+    size_t pinned_bytes() const { return size_t(group) * topk * sizeof(int32_t) + 4 * capacity * rb; }
 
     int device_rows(int ctx) const { return dir.empty() ? ctx : std::min(ctx, hot + capacity); }
-    static int batch(int left) {
-        if (left <= tile) return left;
-        return std::min(tile, left - 17);
+    static int batch(int left, int limit = tile) {
+        if (left <= limit) return left;
+        return std::min(limit, left - 17);
     }
     void init(int ctx, size_t row_bytes) {
+        if (!needs_file(ctx)) { dir.clear(); return; }
         rb = row_bytes;
-        const int rows = device_rows(ctx) - hot;
         slots.assign(ctx - hot, -1);
-        touched.reserve(rows);
-        ids.resize(capacity);
-        keys.resize(rows * rb);
-        values.resize(rows * rb);
+        touched.reserve(capacity);
+        CK(cudaMallocHost(reinterpret_cast<void**>(&ids), pinned_bytes()));
+        buffers[0] = reinterpret_cast<uint8_t*>(ids + group * topk);
+        buffers[1] = buffers[0] + 2 * capacity * rb;
+        for (auto& ev : ready) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
     }
 
     // Only deduplicate physical reads. Keep every selected entry in its original
     // reduction order (including padding) and leave the indexer itself untouched.
-    size_t gather(const ColdKV& file, int pos, int count) {
+    size_t gather(const ColdKV& file, int pos, int count, int32_t* rows, uint8_t* dst) {
         for (int i = 0; i < count * topk; ++i) {
-            int32_t& id = ids[i];
+            int32_t& id = rows[i];
             if (id < hot) continue;
             if (id > pos + i / topk || size_t(id - hot) >= slots.size()) {
                 std::fprintf(stderr, "[kv] invalid DSA row %d at position %d\n", id, pos + i / topk);
@@ -98,17 +112,28 @@ struct TieredKV {
             const int cold = id - hot;
             int32_t& slot = slots[cold];
             if (slot < 0) {
-                const size_t dst = touched.size() * rb;
-                const size_t src = size_t(cold) * rb;
-                std::memcpy(keys.data() + dst, file.k + src, rb);
-                std::memcpy(values.data() + dst, file.v + src, rb);
                 slot = hot + int(touched.size());
                 touched.push_back(cold);
             }
             id = slot;
         }
         const size_t bytes = touched.size() * rb;
-        for (int row : touched) slots[row] = -1;
+        // Read ahead across the sparse source while writing sequentially to pinned RAM.
+        for (size_t i = 0; i < touched.size(); ++i) {
+#if defined(__GNUC__)
+            if (i + 12 < touched.size()) {
+                const size_t next = touched[i + 12] * rb;
+                for (size_t j = 0; j < rb; j += 64) {
+                    __builtin_prefetch(file.k + next + j);
+                    __builtin_prefetch(file.v + next + j);
+                }
+            }
+#endif
+            const size_t src = touched[i] * rb;
+            std::memcpy(dst + i * rb, file.k + src, rb);
+            std::memcpy(dst + bytes + i * rb, file.v + src, rb);
+            slots[touched[i]] = -1;
+        }
         touched.clear();
         staged += bytes * 2;
         return bytes;

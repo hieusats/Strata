@@ -5919,6 +5919,10 @@ int main(int argc, char** argv) {
         }
         kv_arg = NcKvType::Q8_0;
         kv_arg_set = true;
+        if (!ncx::TieredKV::needs_file(ctx)) {
+            std::fprintf(stderr, "[kv] context fits the staging budget; using native GPU KV\n");
+            kv_dir.clear();
+        }
     }
     if (cmd == "plan") {
         Engine pe;

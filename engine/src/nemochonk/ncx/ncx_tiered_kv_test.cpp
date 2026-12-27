@@ -19,10 +19,13 @@ template<class T> struct Device {
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
-    constexpr int ctx = 73728, dim = 256, heads = 16, queries = 69, topk = ncx::TieredKV::topk;
+    constexpr int ctx = 73728, dim = 256, heads = 16, queries = 273, topk = ncx::TieredKV::topk;
     constexpr auto type = NcKvType::Q8_0;
     const size_t rb = nc_kv_row_bytes(dim, type);
     ncx::TieredKV tier;
+    tier.dir = ".";
+    tier.init(topk + ncx::TieredKV::capacity, rb);
+    if (!tier.dir.empty() || tier.ids) return 1;
     tier.dir = ".";
     tier.init(ctx, rb);
     ncx::ColdKV file;
@@ -32,7 +35,7 @@ int main() {
     Device<uint8_t> full_k(ctx * rb), full_v(ctx * rb), kc(gpu_bytes), vc(gpu_bytes);
     Device<__nv_bfloat16> k(ctx * dim), v(ctx * dim), q(queries * heads * dim), expected(queries * heads * dim), actual(queries * heads * dim);
     Device<int32_t> indices(queries * topk);
-    Device<float> split_o(256 * heads * dim), split_ml(256 * heads * 2);
+    Device<float> split_o(queries * heads * dim), split_ml(queries * heads * 2);
     std::mt19937 rng(37);
     auto fill = [&](auto* dst, size_t n) {
         std::vector<__nv_bfloat16> host(n);
@@ -49,7 +52,7 @@ int main() {
         ncx::append_cold(tier, file, k.p, v.p, kc.p, vc.p, pos, n, dim, type, st);
     };
     append(0, ctx - queries);
-    for (int n : {69, 35, 17, 16, 8, 1}) {
+    for (int n : {273, 152, 137, 136, 128, 69, 35, 17, 16, 8, 1}) {
         const int pos = ctx - n;
         append(pos, n); // overwrite previously staged suffix after a rewind
         std::vector<int32_t> ids(n * topk);
