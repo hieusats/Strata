@@ -470,6 +470,8 @@ struct Engine {
     ~Engine() {
         if (offload.archived) std::fprintf(stderr, "[kv] NVMe: archived %.2f MiB, staged %.2f MiB (logical transfers)\n",
                                           offload.archived / 1048576.0, offload.staged / 1048576.0);
+        if (offload.history_loads) std::fprintf(stderr, "[kv] prefill: %zu history loads, %zu contiguous reuses\n",
+                                               offload.history_loads, offload.history_reuses);
         if (offload.decode_queries) std::fprintf(stderr, "[kv] decode: %zu layer queries, %zu cached rows, %zu misses, %.3f MiB K/V uploaded\n",
             offload.decode_queries, offload.decode_hits, offload.decode_misses, 2.0 * offload.rb * offload.decode_misses / 1048576.0);
         if (cpool) cpool.reset();
@@ -3472,6 +3474,18 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
 
+    // Charge a single layer against the existing borrow limit. Without enough
+    // space the tiled sparse path remains available, regardless of context size.
+    int history_rows = 0;
+    if (allow_super && !offload.dir.empty() && n_tokens > tmax &&
+        pos + n_tokens > offload.device_rows(max_ctx)) {
+        const size_t bytes = (2 * offload.rb * (pos + n_tokens) + 255) & ~size_t(255);
+        if (row_need + extra + bytes <= frac * hot_span) {
+            history_rows = pos + n_tokens;
+            row_need += bytes;
+        }
+    }
+
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     // P07: only reserve/evict super_T buffers when allow_super is true (prefill_prompt / P15 serve super-batch).
     // P15: raise borrow share on 8 GB cards to 0.78 (MAX=32768) so S=7..8 unlocks +31..59% 64K prefill instead of regressing at 0.35 (S=1).
@@ -3539,6 +3553,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_aliasing = true;
     alloc_row_scratch((size_t)T);
     pp_aliasing = false;
+    if (history_rows) {
+        offload.prefill = {dalloc<uint8_t>(2 * offload.rb * history_rows), history_rows};
+    }
     const int pf_half = std::max(1, tier.nscratch / 2);
     const int pf_sbase = tier.nslots - tier.nscratch;
     size_t n_stg = 0;
@@ -3654,6 +3671,7 @@ void Engine::pp_end() {
     size_t i = 0;
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
     split_slots_cap = pp_saved_split_slots_cap;
+    offload.prefill = {};
     d_arena = nullptr;
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;

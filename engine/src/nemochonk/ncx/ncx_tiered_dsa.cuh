@@ -10,8 +10,56 @@ using namespace strata::nemochonk;
 // A single stream orders all transfers against the native append and MQA kernels.
 inline void append_cold(TieredKV& tier, ColdKV& file, const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* kc, void* vc, int pos, int count, int dim, NcKvType type, cudaStream_t st) {
-    if (count != 1) file.invalidate();
+    auto& pp = tier.prefill;
+    const int end = pos + count;
     const int prefix = std::clamp(tier.hot - pos, 0, count);
+    // The entire live sequence fits in this layer's existing allocation. Mirror
+    // appends so a later transition or conversation snapshot needs no backfill.
+    const bool resident = end <= tier.hot + TieredKV::capacity && pos <= std::max(tier.hot, file.resident_end);
+    const bool borrow = !resident && count > 16 && end <= pp.rows;
+    if (resident || borrow) {
+        file.invalidate();
+        auto* keys = static_cast<uint8_t*>(kc);
+        auto* vals = static_cast<uint8_t*>(vc);
+        if (borrow) {
+            keys = pp.data;
+            vals = keys + pp.rows * tier.rb;
+            if (pp.owner != &file || pp.end != pos) {
+                const size_t head = std::min(pos, tier.hot) * tier.rb;
+                const size_t tail = pos * tier.rb - head;
+                CK(cudaMemcpyAsync(keys, kc, head, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(vals, vc, head, cudaMemcpyDeviceToDevice, st));
+                if (tail) {
+                    CK(cudaMemcpyAsync(keys + head, file.k, tail, cudaMemcpyHostToDevice, st));
+                    CK(cudaMemcpyAsync(vals + head, file.v, tail, cudaMemcpyHostToDevice, st));
+                    tier.staged += 2 * tail;
+                }
+                ++tier.history_loads;
+            } else {
+                ++tier.history_reuses;
+            }
+        } else {
+            file.resident_end = end;
+        }
+        pp.owner = borrow ? &file : nullptr;
+        pp.end = end;
+        nc_kv_cache_append(k, v, keys, vals, pos, count, dim, st, type);
+        if (borrow && prefix) {
+            CK(cudaMemcpyAsync(static_cast<uint8_t*>(kc) + pos * tier.rb, keys + pos * tier.rb, prefix * tier.rb, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(static_cast<uint8_t*>(vc) + pos * tier.rb, vals + pos * tier.rb, prefix * tier.rb, cudaMemcpyDeviceToDevice, st));
+        }
+        if (count > prefix) {
+            const size_t src = (pos + prefix) * tier.rb, dst = src - tier.hot * tier.rb;
+            const size_t bytes = (count - prefix) * tier.rb;
+            CK(cudaMemcpyAsync(file.k + dst, keys + src, bytes, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(file.v + dst, vals + src, bytes, cudaMemcpyDeviceToHost, st));
+            tier.archived += 2 * bytes;
+        }
+        return;
+    }
+    pp.owner = nullptr;
+    if (count != 1) file.invalidate();
+    file.resident_end = 0;
     if (prefix) nc_kv_cache_append(k, v, kc, vc, pos, prefix, dim, st, type);
     for (int i = prefix; i < count; i += TieredKV::capacity) {
         const int n = std::min(count - i, TieredKV::capacity);
@@ -53,6 +101,16 @@ inline void fetch_decode(TieredKV& tier, ColdKV& file, void* kc, void* vc, int32
 inline void attend_cold(TieredKV& tier, ColdKV& file, const __nv_bfloat16* q, void* kc, void* vc,
                         int32_t* indices, __nv_bfloat16* out, float* split_o, float* split_ml,
                         int pos, int count, int heads, int dim, NcKvType type, cudaStream_t st) {
+    const auto& pp = tier.prefill;
+    if (file.resident_end == pos + count || pp.owner == &file) {
+        if (pp.owner == &file) {
+            kc = pp.data;
+            vc = pp.data + pp.rows * tier.rb;
+        }
+        nc_mqa_attention(q, kc, vc, indices, TieredKV::topk, out, split_o, split_ml,
+                         pos, count, heads, dim, st, nullptr, type, false);
+        return;
+    }
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
     if (count == 1) {
         fetch_decode(tier, file, kc, vc, indices, pos, st);

@@ -51,7 +51,8 @@ int main() {
         nc_kv_cache_append(k.p, v.p, full_k.p, full_v.p, pos, n, dim, st, type);
         ncx::append_cold(tier, file, k.p, v.p, kc.p, vc.p, pos, n, dim, type, st);
     };
-    append(0, ctx - queries);
+    const int boundary = topk + ncx::TieredKV::capacity;
+    append(0, boundary - queries);
     auto compare = [&](int pos, int n) {
         append(pos, n);
         std::vector<int32_t> ids(n * topk);
@@ -75,6 +76,18 @@ int main() {
         CK(cudaStreamSynchronize(st));
         if (ref != result) { std::fprintf(stderr, "Q8_0 mismatch at %d for T=%d\n", pos, n); std::exit(1); }
     };
+    compare(boundary - queries, queries);
+    if (tier.staged != 0) return 1;
+    Device<uint8_t> history(2 * ctx * rb);
+    tier.prefill = {history.p, ctx};
+    compare(boundary, 128);
+    compare(boundary + 128, 128);
+    if (tier.history_loads != 1 || tier.history_reuses != 1) return 1;
+    compare(boundary + 64, 128); // rewind must reload the historical prefix
+    if (tier.history_loads != 2) return 1;
+    tier.prefill = {};
+    compare(boundary + 192, 1);
+    append(boundary + 193, ctx - queries - boundary - 193);
     for (int n : {273, 152, 137, 136, 128, 69, 35, 17, 16, 8}) compare(ctx - n, n);
     for (int i = 65; i > 0; --i) compare(ctx - i, 1);
     if (!tier.decode_hits || !tier.decode_misses) return 1;

@@ -26,7 +26,9 @@ struct ColdKV {
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
     DecodeCache cache;
 #endif
+    int resident_end = 0;
     void invalidate() {
+        resident_end = 0;
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
         cache.next = -1;
 #endif
@@ -87,6 +89,16 @@ struct TieredKV {
     cudaEvent_t ready[2] = {};
     size_t staged = 0, archived = 0, index_bytes = 0;
     size_t decode_hits = 0, decode_misses = 0, decode_queries = 0;
+
+    // Borrow one layer's K/V from the prefill arena, never from the decode budget.
+    // Chunks of the same layer run consecutively in layer-major prefill.
+    struct Prefill {
+        uint8_t* data = nullptr;
+        int rows = 0;
+        const ColdKV* owner = nullptr;
+        int end = 0;
+    } prefill;
+    size_t history_loads = 0, history_reuses = 0;
     static constexpr size_t metadata_per_layer =
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
         DecodeCache::bytes;
