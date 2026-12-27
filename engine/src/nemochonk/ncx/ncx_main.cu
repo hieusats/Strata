@@ -3474,17 +3474,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
 
-    // Charge a single layer against the existing borrow limit. Without enough
-    // space the tiled sparse path remains available, regardless of context size.
-    int history_rows = 0;
-    if (allow_super && !offload.dir.empty() && n_tokens > tmax &&
-        pos + n_tokens > offload.device_rows(max_ctx)) {
-        const size_t bytes = (2 * offload.rb * (pos + n_tokens) + 255) & ~size_t(255);
-        if (row_need + extra + bytes <= frac * hot_span) {
-            history_rows = pos + n_tokens;
-            row_need += bytes;
-        }
-    }
+    const int history_rows = allow_super && !offload.dir.empty() && n_tokens > tmax &&
+        pos + n_tokens > offload.device_rows(max_ctx) ? pos + n_tokens : 0;
+    const size_t history_bytes = 2 * offload.rb * history_rows;
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     // P07: only reserve/evict super_T buffers when allow_super is true (prefill_prompt / P15 serve super-batch).
@@ -3495,8 +3487,16 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const int pf_half_est = std::max(1, nscr_total / 2);
     const size_t max_stg_groups = n_moe * (size_t)((NEXP + pf_half_est - 1) / pf_half_est);
     const size_t tab_need = (n_moe + max_stg_groups) * (size_t)NEXP * sizeof(ncx::ExpDesc) + 4096;
-    const size_t per_tok_lm = (size_t)R * H * 4 + (size_t)LAT * 2 + (size_t)LAT * 8 + (size_t)TOPK * 4 + (size_t)TOPK * 4;
-    const size_t zacc_s1_need = (size_t)T * LAT * 8 + 256;
+    // B1 finishes all DSA reads before B2 initializes the MoE accumulator on st.
+    // Borrow only the larger workspace; B3 consumes the accumulator before the next layer.
+    auto workspace = [&](int rows) {
+        const size_t accum = allow_super && lm_env ? size_t(rows) * LAT * sizeof(double) : 0;
+        return std::max(history_bytes, accum);
+    };
+    auto lm_bytes = [&](int rows) {
+        const size_t per_row = size_t(R) * H * 4 + size_t(LAT) * 2 + size_t(TOPK) * 8;
+        return workspace(rows) + (rows > T ? size_t(rows) * per_row + 4096 : 256);
+    };
 
     int super_T = T;
     if (allow_super && lm_env && n_tokens > T) {
@@ -3508,14 +3508,14 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
         int cand = std::min(n_tokens, default_cap);
         while (cand > T) {
-            const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096;
-            if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
+            if (row_need + extra + tab_need + lm_bytes(cand) <= max_borrow) { super_T = cand; break; }
             cand = std::max(T, ((cand / T) - 1) * T);
         }
     }
     const bool use_multi = (super_T > T);
-    const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
-    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need;
+    const size_t lm_need = allow_super && lm_env ? tab_need + lm_bytes(super_T) : history_bytes;
+    const size_t need = row_need + extra + lm_need;
+    if (history_rows && need > frac * hot_span) return tmax;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -3553,9 +3553,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_aliasing = true;
     alloc_row_scratch((size_t)T);
     pp_aliasing = false;
-    if (history_rows) {
-        offload.prefill = {dalloc<uint8_t>(2 * offload.rb * history_rows), history_rows};
-    }
+    if (history_rows && !lm_env) offload.prefill = {dalloc<uint8_t>(history_bytes), history_rows};
     const int pf_half = std::max(1, tier.nscratch / 2);
     const int pf_sbase = tier.nslots - tier.nscratch;
     size_t n_stg = 0;
@@ -3613,16 +3611,16 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         if (use_multi) {
             d_lm_streams = dalloc<float>((size_t)super_T * R * H);
             d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);
-            d_lm_zacc = dalloc<double>((size_t)super_T * LAT);
             d_lm_ids = dalloc<int32_t>((size_t)super_T * TOPK);
             d_lm_wts = dalloc<float>((size_t)super_T * TOPK);
         } else {
             d_lm_streams = d_streams;
             d_lm_latent = d_latent;
-            d_lm_zacc = dalloc<double>((size_t)T * LAT);
             d_lm_ids = d_topk_ids;
             d_lm_wts = d_topk_wts;
         }
+        d_lm_zacc = dalloc<double>(workspace(super_T) / sizeof(double));
+        if (history_rows) offload.prefill = {reinterpret_cast<uint8_t*>(d_lm_zacc), history_rows};
         // Upload static resident + staging ExpDesc tables ONCE (sync memcpy from local stack vectors)
         CK(cudaMemcpy(d_pp_res_tab, h_res.data(), h_res.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
         if (n_stg > 0) {
@@ -4005,6 +4003,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         if (l.mixer == 1) ++gdp_idx;
         pmark("super_mix");
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
+        offload.prefill.owner = nullptr;
 #if defined(STRATA_USE_HIP)
         if (pack.is_gguf) {
             const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
@@ -6591,17 +6590,24 @@ int main(int argc, char** argv) {
             double t0 = now_s();
             e.prefill_prompt(ids.data(), (int)ids.size(), tmax, true);
             CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-    double t1 = now_s();
+            const double t1 = now_s();
             int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
             std::vector<int> outv;
+            double after_first = 0;
+            int steps = 0;
             for (int g = 0; g < gen; ++g) {
                 outv.push_back(last);
                 if (last == 2) break;  // </s>
                 e.forward(&last, 1);
                 e.logits(0, 1);
-            last = e.argmax_row0();
+                last = e.argmax_row0();
+                if (++steps == 1) after_first = now_s();
             }
-            double t2 = now_s();
+            const double t2 = now_s();
+            if (steps > 1 && !e.offload.dir.empty()) {
+                std::fprintf(stderr, "[kv] handoff + first step %.3f ms, remaining %d steps %.2f tok/s\n",
+                             1e3 * (after_first - t1), steps - 1, (steps - 1) / (t2 - after_first));
+            }
             std::printf("GEN %s prefill %zu tok %.3fs | decode %zu tok %.3fs (%.1f tok/s) :", id.c_str(), ids.size(), t1 - t0, outv.size(), t2 - t1,
                         outv.size() / std::max(1e-9, t2 - t1));
             for (int t : outv) std::printf(" %d", t);
